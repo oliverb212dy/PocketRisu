@@ -933,6 +933,10 @@ if (m) {
 
 `readInlay(id)` returns `null` if no asset exists for the given UUID. Supported `type` values: `'image' | 'video' | 'audio' | 'signature'`.
 
+#### Inlay Asset Name Plugin
+
+The [`plugins/inlay-asset-name.js`](./plugins/inlay-asset-name.js) example accepts an inlay UUID through its `inlay_uuid` argument and logs the matching asset name. Import the plugin, enter the UUID in the plugin settings, and check the plugin log for the result.
+
 ### Theming
 
 #### Color Scheme
