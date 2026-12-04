@@ -6,6 +6,7 @@
     import ShLoadingDialog from 'src/lib/UI/GUI/ShLoadingDialog.svelte'
     import ShSwitch from 'src/lib/UI/GUI/ShSwitch.svelte'
     import { Tooltip } from 'bits-ui'
+    import { zipSync } from 'fflate'
     import {
         RefreshCwIcon,
         HardDriveIcon,
@@ -20,9 +21,10 @@
         ImageOffIcon,
         GaugeIcon,
         CopyIcon,
+        DownloadIcon,
     } from '@lucide/svelte'
     import { alertConfirm, alertMd, notifyError, notifySuccess } from 'src/ts/alert'
-    import { forageStorage } from 'src/ts/globalApi.svelte'
+    import { downloadFile, forageStorage } from 'src/ts/globalApi.svelte'
     import { DBState, SystemSubmenuIndex, settingsOpen } from 'src/ts/stores.svelte'
     import { getDatabase } from 'src/ts/storage/database.svelte'
     import { changeChar } from 'src/ts/characters'
@@ -74,7 +76,6 @@
     interface ModuleStats {
         modules: ModuleBreakdown[]
     }
-
     // ── State ────────────────────────────────────────────────────────────────
     let stats = $state<Stats | null>(null)
     let loading = $state(false)
@@ -91,6 +92,10 @@
     let modError = $state<string | null>(null)
     let modElapsed = $state<number | null>(null)
     let modShown = $state(50)
+    let orphanLoading = $state(false)
+    let orphanError = $state<string | null>(null)
+    let orphanProgress = $state(0)
+    let orphanProgressText = $state('')
 
     let optimizeOpen = $state(false)
     let optimizeMessage = $state('')
@@ -103,6 +108,7 @@
     let showFullDisk = $state(false)
 
     const PAGE_SIZE = 50
+    const MAX_ORPHAN_ARCHIVE_BYTES = 1.5 * 1024 * 1024 * 1024
 
     // ── Format helpers ───────────────────────────────────────────────────────
     function fmtBytes(n: number | null | undefined): string {
@@ -224,10 +230,74 @@
             // The per-character panel carries its own orphan tally — drop it so
             // it cannot keep showing a count we just cleared.
             characters = null
+            orphanError = null
         } catch (err) {
             notifyError(language.storageOrphanFailed + ': ' + (err instanceof Error ? err.message : String(err)))
         } finally {
             optimizeOpen = false
+        }
+    }
+
+    async function downloadOrphanAssets() {
+        orphanLoading = true
+        orphanError = null
+        orphanProgress = 0
+        orphanProgressText = language.storageOrphanLoading
+        try {
+            const auth = await forageStorage.createAuth()
+            const res = await fetch('/api/db/assets/orphans', { headers: { 'risu-auth': auth } })
+            const json = await res.json().catch(() => ({}))
+            if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`)
+            const orphanAssets = Array.isArray(json?.assets) ? json.assets : []
+            if (orphanAssets.length === 0) {
+                orphanProgress = 100
+                return
+            }
+
+            let completedFiles = 0
+            let partIndex = 0
+            let files: Record<string, Uint8Array> = {}
+            let partBytes = 0
+            const usedNames = new Map<string, number>()
+            const downloadPart = async () => {
+                if (Object.keys(files).length === 0) return
+                partIndex++
+                orphanProgressText = language.storageOrphanCompressing(partIndex)
+                await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+                const archive = zipSync(files, { level: 0 })
+                await downloadFile(`orphan-media-part-${String(partIndex).padStart(3, '0')}.zip`, archive)
+                files = {}
+                partBytes = 0
+            }
+
+            for (const asset of orphanAssets) {
+                const assetRes = await fetch(`/api/asset/${Buffer.from(asset.key, 'utf-8').toString('hex')}`, {
+                    headers: { 'risu-auth': auth },
+                })
+                if (!assetRes.ok) throw new Error(`${asset.name}: HTTP ${assetRes.status}`)
+                const data = new Uint8Array(await assetRes.arrayBuffer())
+                if (Object.keys(files).length > 0 && partBytes + data.byteLength > MAX_ORPHAN_ARCHIVE_BYTES) {
+                    await downloadPart()
+                }
+                const baseName = asset.name || 'orphan-media'
+                const duplicateCount = usedNames.get(baseName) ?? 0
+                usedNames.set(baseName, duplicateCount + 1)
+                const extension = duplicateCount > 0 ? `-${duplicateCount}` : ''
+                files[`${baseName}${extension}`] = data
+                partBytes += data.byteLength
+                completedFiles++
+                orphanProgress = 10 + Math.round((completedFiles / orphanAssets.length) * 70)
+                orphanProgressText = language.storageOrphanProgress(completedFiles, orphanAssets.length, partIndex + 1)
+            }
+            await downloadPart()
+
+            orphanProgress = 100
+            orphanProgressText = language.storageOrphanComplete(partIndex)
+            notifySuccess(language.successExport)
+        } catch (err) {
+            orphanError = err instanceof Error ? err.message : String(err)
+        } finally {
+            orphanLoading = false
         }
     }
 
@@ -843,7 +913,36 @@
                 <ImageOffIcon size={16} />
                 {language.storageOrphanPurge}
             </ShButton>
+            <ShButton variant="outline" onclick={downloadOrphanAssets} disabled={!stats.orphan.available || stats.orphan.count === 0 || orphanLoading}>
+                <DownloadIcon size={16} />
+                {orphanLoading ? language.storageOrphanLoading : language.storageOrphanDownloadAll}
+            </ShButton>
         </div>
+        {#if orphanError}
+            <div class="mt-3">
+                <ShAlert variant="destructive">
+                    {#snippet icon()}<TriangleAlertIcon />{/snippet}
+                    {orphanError}
+                </ShAlert>
+            </div>
+        {:else if orphanLoading}
+            <div class="mt-3 border-t border-darkborderc/50 pt-3">
+                <div class="flex items-center justify-between gap-3 text-textcolor2 text-xs mb-1">
+                    <span>{orphanProgressText}</span>
+                    <span class="tabular-nums">{orphanProgress}%</span>
+                </div>
+                <div
+                    class="h-2 w-full overflow-hidden rounded-full bg-darkborderc"
+                    role="progressbar"
+                    aria-label={orphanProgressText}
+                    aria-valuemin="0"
+                    aria-valuemax="100"
+                    aria-valuenow={orphanProgress}
+                >
+                    <div class="h-full rounded-full bg-primary transition-[width] duration-200" style:width={`${orphanProgress}%`}></div>
+                </div>
+            </div>
+        {/if}
     </div>
 
     <!-- ⑤ Per-character ─────────────────────────────────────────────────── -->
